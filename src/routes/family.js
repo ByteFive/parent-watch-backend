@@ -2,12 +2,13 @@ import { Router } from "express";
 import User from "../models/user.js";
 import { requireAuth, requireRole } from "../middlewares/auth.js";
 import { validateFamilyCode } from "../utils/FamilyCode.js";
+import { requireTrustedOrigin } from "../middlewares/requireTrustedOrigin.js";
 
 const router = Router();
 
 router.use(requireAuth, requireRole("parent"));
 
-router.post("/children", async (req, res) => {
+router.post("/children", requireTrustedOrigin, async (req, res) => {
   try {
     const familyCode = String(req.body.familyCode ?? "").trim().toUpperCase();
 

@@ -9,12 +9,13 @@ import {
 } from "../controllers/authController.js";
 
 import { requireAuth } from "../middlewares/auth.js";
+import { requireTrustedOrigin } from "../middlewares/requireTrustedOrigin.js";
 
 const router = Router();
 
-router.post("/register", register);
-router.post("/login", login);
-router.post("/logout", logout);
+router.post("/register", requireTrustedOrigin, register);
+router.post("/login", requireTrustedOrigin, login);
+router.post("/logout", requireTrustedOrigin, logout);
 
 router.get("/me", requireAuth, me);
 
