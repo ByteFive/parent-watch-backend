@@ -1,14 +1,25 @@
+
 import User from "../models/user.js";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcrypt";
-import ms from 'ms';
 import { createUniqueFamilyCode } from "../utils/FamilyCode.js";
-import { normalizeCpf, isValidCpf, hashCpf } from "../lib/cpf.js";
+import {
+  normalizeCpf,
+  isValidCpf,
+  hashCpf,
+} from "../lib/cpf.js";
+
+const COOKIE_NAME = "token";
+
+const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
+
+const isProduction = process.env.NODE_ENV === "production";
 
 const cookieOptions = {
   httpOnly: true,
-  secure: process.env.NODE_ENV === "production",
-  sameSite: "strict",
+  secure: isProduction,
+  sameSite: isProduction ? "none" : "lax",
+  path: "/",
 };
 
 function publicUser(user) {
@@ -22,19 +33,58 @@ function publicUser(user) {
   };
 }
 
+function generateToken(userId) {
+  if (!process.env.JWT_SECRET) {
+    throw new Error("JWT_SECRET não configurado.");
+  }
+
+  return jwt.sign(
+    { userId: userId.toString() },
+    process.env.JWT_SECRET,
+    { expiresIn: "7d" }
+  );
+}
+
+function setAuthCookie(res, token) {
+  res.cookie(COOKIE_NAME, token, {
+    ...cookieOptions,
+    maxAge: SEVEN_DAYS,
+  });
+}
+
+function clearAuthCookie(res) {
+  res.clearCookie(COOKIE_NAME, cookieOptions);
+}
+
 export async function register(req, res) {
   try {
-    const { firstName, lastName, password, role } = req.body;
+    const firstName = String(req.body.firstName ?? "").trim();
+    const lastName = String(req.body.lastName ?? "").trim();
     const email = String(req.body.email ?? "").trim().toLowerCase();
+    const password = req.body.password;
+    const role = req.body.role;
     const cpf = normalizeCpf(req.body.cpf);
 
-    if (!firstName || !lastName || !cpf || !email || !password || !role) {
+    if (
+      !firstName ||
+      !lastName ||
+      !email ||
+      !password ||
+      !cpf ||
+      !role
+    ) {
       return res.status(400).json({
-        message: "Nome, sobrenome, CPF, email, senha e perfil são obrigatórios.",
+        message: "Todos os campos obrigatórios devem ser preenchidos.",
       });
     }
 
-    if (role !== "parent" && role !== "child") {
+    if (typeof password !== "string" || password.length < 8) {
+      return res.status(400).json({
+        message: "A senha deve possuir pelo menos 8 caracteres.",
+      });
+    }
+
+    if (!["parent", "child"].includes(role)) {
       return res.status(400).json({
         message: "Perfil inválido.",
       });
@@ -46,7 +96,7 @@ export async function register(req, res) {
       });
     }
 
-    if (!email.includes("@")) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return res.status(400).json({
         message: "Email inválido.",
       });
@@ -54,7 +104,9 @@ export async function register(req, res) {
 
     const cpfHash = hashCpf(cpf);
 
-    const existingUser = await User.findOne({ $or: [{ cpfHash }, { email }] });
+    const existingUser = await User.findOne({
+      $or: [{ cpfHash }, { email }],
+    });
 
     if (existingUser) {
       return res.status(409).json({
@@ -64,7 +116,7 @@ export async function register(req, res) {
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    const data = {
+    const userData = {
       firstName,
       lastName,
       email,
@@ -74,10 +126,10 @@ export async function register(req, res) {
     };
 
     if (role === "child") {
-      data.familyCode = await createUniqueFamilyCode();
+      userData.familyCode = await createUniqueFamilyCode();
     }
 
-    const user = await User.create(data);
+    const user = await User.create(userData);
 
     return res.status(201).json({
       message: "Usuário criado com sucesso.",
@@ -90,7 +142,7 @@ export async function register(req, res) {
       });
     }
 
-    console.log("[ERRO] POST /auth/register:", error);
+    console.error("[AUTH REGISTER]", error);
 
     return res.status(500).json({
       message: "Erro interno do servidor.",
@@ -100,16 +152,24 @@ export async function register(req, res) {
 
 export async function login(req, res) {
   try {
-    const { password } = req.body;
     const cpf = normalizeCpf(req.body.cpf);
+    const password = req.body.password;
 
-    if (!cpf || typeof password !== "string") {
+    if (!cpf || typeof password !== "string" || !password) {
       return res.status(400).json({
         message: "CPF e senha são obrigatórios.",
       });
     }
 
-    const user = await User.findOne({ cpfHash: hashCpf(cpf) }).select("+password");
+    if (!isValidCpf(cpf)) {
+      return res.status(400).json({
+        message: "CPF ou senha inválidos.",
+      });
+    }
+
+    const user = await User.findOne({
+      cpfHash: hashCpf(cpf),
+    }).select("+password");
 
     if (!user) {
       return res.status(401).json({
@@ -117,7 +177,10 @@ export async function login(req, res) {
       });
     }
 
-    const passwordIsValid = await bcrypt.compare(password, user.password);
+    const passwordIsValid = await bcrypt.compare(
+      password,
+      user.password
+    );
 
     if (!passwordIsValid) {
       return res.status(401).json({
@@ -125,23 +188,18 @@ export async function login(req, res) {
       });
     }
 
-    const token = jwt.sign(
-      { userId: user._id.toString() },
-      process.env.JWT_SECRET,
-      { expiresIn: "7d" },
-    );
+    const token = generateToken(user._id);
 
-    res.cookie("token", token, {
-      ...cookieOptions,
-      maxAge: ms('1d'),
-    });
+    setAuthCookie(res, token);
 
-    return res.json({
+    res.setHeader("Cache-Control", "no-store");
+
+    return res.status(200).json({
       message: "Login realizado com sucesso.",
       user: publicUser(user),
     });
   } catch (error) {
-    console.log("[ERRO] POST /auth/login:", error);
+    console.error("[AUTH LOGIN]", error);
 
     return res.status(500).json({
       message: "Erro interno do servidor.",
@@ -150,10 +208,21 @@ export async function login(req, res) {
 }
 
 export function logout(req, res) {
-  res.clearCookie("token", cookieOptions);
+  clearAuthCookie(res);
+
   return res.status(204).send();
 }
 
 export function me(req, res) {
-  return res.json({ user: publicUser(req.user) });
+  if (!req.user) {
+    return res.status(401).json({
+      message: "Não autenticado.",
+    });
+  }
+
+  res.setHeader("Cache-Control", "no-store");
+
+  return res.status(200).json({
+    user: publicUser(req.user),
+  });
 }
